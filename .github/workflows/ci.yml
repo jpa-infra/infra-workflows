@@ -1,0 +1,33 @@
+# CI for the shared workflows: actionlint (runs shellcheck on every run: block) and
+# a check that the check_pr block is the same in auto-merge.yml and deploy-gate.yml.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint (pinned, checksum checked)
+        run: |
+          f=actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$f"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$f" | sha256sum -c --quiet
+          tar -xzf "$RUNNER_TEMP/$f" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      - name: check_pr is the same in both workflows
+        run: |
+          block() { sed -n '/# BEGIN check_pr/,/# END check_pr/p' ".github/workflows/$1"; }
+          [ "$(block auto-merge.yml | wc -l)" -gt 10 ] || { echo "::error::check_pr block not found"; exit 1; }
+          diff <(block auto-merge.yml) <(block deploy-gate.yml) \
+            || { echo "::error::check_pr differs between auto-merge.yml and deploy-gate.yml"; exit 1; }

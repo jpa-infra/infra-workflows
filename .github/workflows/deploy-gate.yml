@@ -1,0 +1,194 @@
+# Deploy gate (Notion "CI tests for auto-merge" and "Deploy pipeline", GitHub Free): a
+# reusable workflow every deploy calls first. Moved here from infra-maincluster
+# 2026-12-02. Merging into main is the approval. It passes only when ALL of these hold:
+#   1. the run comes from push or workflow_dispatch (never a PR or a schedule), on main
+#   2. it was started by the owner, or by github-actions[bot] (the auto-merge workflow's
+#      dispatch, workflow_dispatch only), and re-run (triggering_actor) by one of those
+#   3. the commit being deployed was put on main (repository activity API) either
+#      a. by the owner (a PR merge or a direct push), or
+#      b. by github-actions[bot] as a PR merge (auto-merge.yml), and only when the caller
+#         sets required_checks. The gate then checks that PR again on its own: merged
+#         by github-actions[bot], author = automerge_bot, label present, every required
+#         check `success` on its head SHA, no protected path changed.
+#   Anything else fails: a commit pushed or merged by jpa-claude-bot[bot] itself never
+#   deploys, since Free can't block that push.
+#
+# Scope: it holds against Claude's own App jpa-claude-bot, which has no Workflows
+# permission (can't edit this repo's workflows or the callers) and no Actions write
+# (can't start a workflow). It does NOT hold against Anthropic's `claude` GitHub App,
+# installed on both orgs with workflows and actions write: the owner keeps it on purpose.
+#
+# This repo is public, so callers in any org can use it. Caller (deploy.yml):
+#   permissions:
+#     contents: read
+#     pull-requests: read            # 3b only
+#     checks: read                   # 3b only
+#   jobs:
+#     gate:
+#       uses: jpa-infra/infra-workflows/.github/workflows/deploy-gate.yml@<commit sha>
+#       with:                        # 3b only; same lists as the repo's auto-merge.yml
+#         required_checks: |
+#           test / test
+#     deploy:
+#       needs: gate
+name: deploy-gate
+on:
+  workflow_call:
+    inputs:
+      owner:
+        description: GitHub login allowed to deploy
+        type: string
+        default: AlphaAqua
+      required_checks:
+        description: Check run names that an auto-merged PR must have passed, one per line. Empty = auto-merged commits never deploy
+        type: string
+        default: ""
+      protected_paths:
+        description: Extra protected path globs, one per line (same as the auto-merge caller's)
+        type: string
+        default: ""
+      automerge_bot:
+        description: The only PR author whose auto-merged PRs deploy
+        type: string
+        default: jpa-claude-bot[bot]
+      automerge_label:
+        description: Label that asked for auto-merge
+        type: string
+        default: automerge
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest   # no secrets, no LAN: never the home-infra runner
+    timeout-minutes: 5
+    steps:
+      - name: Push or dispatch, on main, by the owner or the auto-merge workflow
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ inputs.owner }}
+        run: |
+          fail() { echo "::error::deploy gate: $*"; exit 1; }
+          GHA='github-actions[bot]'
+          case "$EVENT" in push | workflow_dispatch) ;; *) fail "deploys only run on push or workflow_dispatch (got $EVENT)" ;; esac
+          [ "$REF" = refs/heads/main ] || fail "deploys only run on refs/heads/main (got $REF)"
+          case "$ACTOR" in
+            "$OWNER") ;;
+            "$GHA") [ "$EVENT" = workflow_dispatch ] || fail "$GHA may only start a deploy by workflow_dispatch" ;;
+            *) fail "started by $ACTOR, only $OWNER or the auto-merge workflow may deploy" ;;
+          esac
+          case "$TRIGGERING_ACTOR" in
+            "$OWNER" | "$ACTOR") ;;
+            *) fail "re-run by $TRIGGERING_ACTOR, only $OWNER may re-run a deploy" ;;
+          esac
+          echo "ok: $EVENT on $REF by $ACTOR (run by $TRIGGERING_ACTOR)"
+      - name: The commit was put on main by the owner, or auto-merged under the rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          OWNER: ${{ inputs.owner }}
+          BOT: ${{ inputs.automerge_bot }}
+          LABEL: ${{ inputs.automerge_label }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          EXTRA_PROTECTED: ${{ inputs.protected_paths }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::deploy gate: $*"; exit 1; }
+          GHA='github-actions[bot]'
+          # On a push event the run can start before the activity is recorded: retry ~1 min.
+          act=""
+          for try in 1 2 3 4 5 6; do
+            act=$(gh api "repos/$REPO/activity?ref=refs/heads/main&per_page=100" \
+              --jq "map(select(.after == \"$SHA\")) | first // empty | \"\(.activity_type) \(.actor.login)\"")
+            [ -n "$act" ] && break
+            [ "$try" = 6 ] || sleep 10
+          done
+          [ -n "$act" ] || fail "no push or merge to main found for $SHA in the last 100 activities"
+          read -r type by <<<"$act"
+          case "$type" in push | pr_merge | merge_queue_merge | force_push) ;; *) fail "unexpected activity $type for $SHA" ;; esac
+          if [ "$by" = "$OWNER" ]; then
+            echo "ok: $SHA put on main by $by ($type)"
+            exit 0
+          fi
+          if [ "$by" != "$GHA" ] || [ "$type" != pr_merge ]; then
+            fail "$SHA was put on main by $by ($type): only $OWNER's commits or auto-merged PRs deploy"
+          fi
+          [ -n "$(tr -d '[:space:]' <<<"$REQUIRED_CHECKS")" ] \
+            || fail "$SHA was auto-merged, but this repo's deploy sets no required_checks: auto-merge deploys are off"
+
+          # BEGIN check_pr (identical in auto-merge.yml and deploy-gate.yml; CI compares them)
+          # Default protected paths: what CI runs or installs. Bash globs, * also matches /.
+          PROTECTED_PATHS=".github/*
+          Makefile
+          */Makefile
+          *.mk
+          tests/*
+          */tests/*
+          .yamllint*
+          */.yamllint*
+          .ansible-lint*
+          */.ansible-lint*
+          .gitleaks*
+          .pre-commit-config.y*ml
+          *requirements*.txt
+          *requirements*.y*ml
+          *.terraform.lock.hcl
+          .terraform.lock.hcl
+          CODEOWNERS
+          $EXTRA_PROTECTED"
+          # check_pr PR HEAD_SHA: 0 = ok; 1 = refused (REASON); 2 = not ready (REASON).
+          # Needs REPO, BOT, LABEL, REQUIRED_CHECKS, PROTECTED_PATHS and gh.
+          check_pr() {
+            local pr=$1 sha=$2 author changed files f pat name line status concl
+            REASON=""
+            author=$(gh api "repos/$REPO/pulls/$pr" --jq .user.login)
+            [ "$author" = "$BOT" ] || { REASON="author is $author, auto-merge is only for $BOT"; return 1; }
+            gh api "repos/$REPO/pulls/$pr" --jq '.labels[].name' | grep -qxF -- "$LABEL" \
+              || { REASON="no label $LABEL"; return 1; }
+            changed=$(gh api "repos/$REPO/pulls/$pr" --jq .changed_files)
+            [ "$changed" -le 3000 ] || { REASON="$changed files changed, the API lists only 3000"; return 1; }
+            files=$(gh api --paginate "repos/$REPO/pulls/$pr/files?per_page=100" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              while IFS= read -r pat; do
+                pat="${pat#"${pat%%[![:space:]]*}"}"
+                [ -n "$pat" ] || continue
+                # shellcheck disable=SC2053  # $pat is a glob on purpose
+                if [[ $f == $pat ]]; then
+                  REASON="changes the protected path $f (matches $pat): the owner merges this one"
+                  return 1
+                fi
+              done <<<"$PROTECTED_PATHS"
+            done <<<"$files"
+            # Latest GitHub Actions check run per name on the head SHA.
+            runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.app.slug == "github-actions")
+                    | [(.started_at // ""), .name, .status, (.conclusion // "none")] | @tsv' \
+              | sort | awk -F'\t' '{ last[$2] = $3 "\t" $4 } END { for (n in last) print n "\t" last[n] }')
+            [ -n "$(tr -d '[:space:]' <<<"$REQUIRED_CHECKS")" ] || { REASON="no required checks set"; return 1; }
+            while IFS= read -r name; do
+              name="${name#"${name%%[![:space:]]*}"}"; name="${name%"${name##*[![:space:]]}"}"
+              [ -n "$name" ] || continue
+              line=$(awk -F'\t' -v n="$name" '$1 == n' <<<"$runs")
+              [ -n "$line" ] || { REASON="check '$name' has not run on $sha"; return 2; }
+              IFS=$'\t' read -r _ status concl <<<"$line"
+              [ "$status" = completed ] || { REASON="check '$name' is $status"; return 2; }
+              [ "$concl" = success ] || { REASON="check '$name' is $concl"; return 2; }
+            done <<<"$REQUIRED_CHECKS"
+            return 0
+          }
+          # END check_pr
+
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq "map(select(.merged_at != null and .merge_commit_sha == \"$SHA\")) | first | .number // empty")
+          [ -n "$pr" ] || fail "no merged PR has $SHA as its merge commit"
+          read -r merged_by head base < <(gh api "repos/$REPO/pulls/$pr" --jq '[.merged_by.login, .head.sha, .base.ref] | @tsv')
+          [ "$merged_by" = "$GHA" ] || fail "PR #$pr was merged by $merged_by, not the auto-merge workflow"
+          [ "$base" = main ] || fail "PR #$pr base is $base"
+          rc=0; check_pr "$pr" "$head" || rc=$?
+          [ "$rc" = 0 ] || fail "PR #$pr: $REASON"
+          echo "ok: $SHA is auto-merged PR #$pr ($head), every required check passed"
