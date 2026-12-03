@@ -1,0 +1,212 @@
+# Auto-merge for Claude's PRs (Notion "CI tests for auto-merge", GitHub Free: no
+# required status checks on private repos, so this workflow and deploy-gate.yml do the
+# enforcing). Claude never merges: it adds the label `automerge` to its PR, and this
+# workflow merges when ALL of these hold:
+#   1. PR open, not draft, base main, author = inputs.bot (jpa-claude-bot[bot])
+#   2. the label inputs.label is on the PR
+#   3. the branch is up to date with main (what was tested is what lands)
+#   4. every check in inputs.required_checks is `success` on the head SHA, as a check
+#      run from GitHub Actions (a check run made by another App doesn't count)
+#   5. no changed file matches a protected path: the files CI runs (Makefile, tests/,
+#      lint and gitleaks configs, requirements). Claude can't edit .github/workflows/,
+#      but it could edit those and make CI pass on nothing. Those PRs the owner merges.
+# Then it merges with the head SHA pinned, and starts inputs.deploy_workflow by
+# workflow_dispatch: a merge by GITHUB_TOKEN doesn't fire `push` workflows. The deploy
+# gate checks the PR again on its own before anything deploys.
+#
+# Refused PRs (1, 2 and 5) get a comment and lose the label. Not-ready PRs (3, 4: checks
+# pending or failed, branch behind) are left alone: the next trigger looks again.
+#
+# Caller (.github/workflows/auto-merge.yml in each repo; only the owner edits it):
+#   name: auto-merge
+#   on:
+#     workflow_run:
+#       workflows: [test]            # every workflow that makes a required check
+#       types: [completed]
+#     pull_request_target:
+#       types: [labeled]
+#   permissions:
+#     contents: write                # merge
+#     pull-requests: write           # comment, remove the label
+#     checks: read
+#     actions: write                 # start the deploy workflow
+#   concurrency:
+#     group: auto-merge-${{ github.repository }}
+#     cancel-in-progress: false
+#   jobs:
+#     auto-merge:
+#       uses: jpa-infra/infra-workflows/.github/workflows/auto-merge.yml@<commit sha>
+#       with:
+#         required_checks: |
+#           test / test
+#         deploy_workflow: deploy.yml
+# Never check out or run PR code here: pull_request_target runs with write access.
+name: auto-merge
+on:
+  workflow_call:
+    inputs:
+      required_checks:
+        description: Check run names that must be `success` on the PR head, one per line (exact names, e.g. "test / test")
+        type: string
+        required: true
+      protected_paths:
+        description: Extra protected path globs, one per line, added to the defaults (* also matches /)
+        type: string
+        default: ""
+      bot:
+        description: The only PR author this workflow merges for
+        type: string
+        default: jpa-claude-bot[bot]
+      label:
+        description: Label that asks for auto-merge
+        type: string
+        default: automerge
+      merge_method:
+        description: squash, merge or rebase
+        type: string
+        default: squash
+      deploy_workflow:
+        description: Workflow file to start on main after the merge (empty = none)
+        type: string
+        default: ""
+      deploy_inputs:
+        description: JSON object of inputs for deploy_workflow (strings), e.g. {"check":"false"}
+        type: string
+        default: "{}"
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+jobs:
+  merge:
+    runs-on: ubuntu-latest   # no secrets, no LAN: never the home-infra runner
+    timeout-minutes: 10
+    steps:
+      - name: Merge eligible PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          EVENT_PR: ${{ github.event.pull_request.number }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          BOT: ${{ inputs.bot }}
+          LABEL: ${{ inputs.label }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          EXTRA_PROTECTED: ${{ inputs.protected_paths }}
+          MERGE_METHOD: ${{ inputs.merge_method }}
+          DEPLOY_WORKFLOW: ${{ inputs.deploy_workflow }}
+          DEPLOY_INPUTS: ${{ inputs.deploy_inputs }}
+        run: |
+          set -euo pipefail
+          # BEGIN check_pr (identical in auto-merge.yml and deploy-gate.yml; CI compares them)
+          # Default protected paths: what CI runs or installs. Bash globs, * also matches /.
+          PROTECTED_PATHS=".github/*
+          Makefile
+          */Makefile
+          *.mk
+          tests/*
+          */tests/*
+          .yamllint*
+          */.yamllint*
+          .ansible-lint*
+          */.ansible-lint*
+          .gitleaks*
+          .pre-commit-config.y*ml
+          *requirements*.txt
+          *requirements*.y*ml
+          *.terraform.lock.hcl
+          .terraform.lock.hcl
+          CODEOWNERS
+          $EXTRA_PROTECTED"
+          # check_pr PR HEAD_SHA: 0 = ok; 1 = refused (REASON); 2 = not ready (REASON).
+          # Needs REPO, BOT, LABEL, REQUIRED_CHECKS, PROTECTED_PATHS and gh.
+          check_pr() {
+            local pr=$1 sha=$2 author changed files f pat name line status concl
+            REASON=""
+            author=$(gh api "repos/$REPO/pulls/$pr" --jq .user.login)
+            [ "$author" = "$BOT" ] || { REASON="author is $author, auto-merge is only for $BOT"; return 1; }
+            gh api "repos/$REPO/pulls/$pr" --jq '.labels[].name' | grep -qxF -- "$LABEL" \
+              || { REASON="no label $LABEL"; return 1; }
+            changed=$(gh api "repos/$REPO/pulls/$pr" --jq .changed_files)
+            [ "$changed" -le 3000 ] || { REASON="$changed files changed, the API lists only 3000"; return 1; }
+            files=$(gh api --paginate "repos/$REPO/pulls/$pr/files?per_page=100" \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              while IFS= read -r pat; do
+                pat="${pat#"${pat%%[![:space:]]*}"}"
+                [ -n "$pat" ] || continue
+                # shellcheck disable=SC2053  # $pat is a glob on purpose
+                if [[ $f == $pat ]]; then
+                  REASON="changes the protected path $f (matches $pat): the owner merges this one"
+                  return 1
+                fi
+              done <<<"$PROTECTED_PATHS"
+            done <<<"$files"
+            # Latest GitHub Actions check run per name on the head SHA.
+            runs=$(gh api --paginate "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.app.slug == "github-actions")
+                    | [(.started_at // ""), .name, .status, (.conclusion // "none")] | @tsv' \
+              | sort | awk -F'\t' '{ last[$2] = $3 "\t" $4 } END { for (n in last) print n "\t" last[n] }')
+            [ -n "$(tr -d '[:space:]' <<<"$REQUIRED_CHECKS")" ] || { REASON="no required checks set"; return 1; }
+            while IFS= read -r name; do
+              name="${name#"${name%%[![:space:]]*}"}"; name="${name%"${name##*[![:space:]]}"}"
+              [ -n "$name" ] || continue
+              line=$(awk -F'\t' -v n="$name" '$1 == n' <<<"$runs")
+              [ -n "$line" ] || { REASON="check '$name' has not run on $sha"; return 2; }
+              IFS=$'\t' read -r _ status concl <<<"$line"
+              [ "$status" = completed ] || { REASON="check '$name' is $status"; return 2; }
+              [ "$concl" = success ] || { REASON="check '$name' is $concl"; return 2; }
+            done <<<"$REQUIRED_CHECKS"
+            return 0
+          }
+          # END check_pr
+
+          case "$MERGE_METHOD" in squash | merge | rebase) ;; *) echo "::error::bad merge_method $MERGE_METHOD"; exit 1 ;; esac
+          jq -e 'type == "object"' <<<"$DEPLOY_INPUTS" >/dev/null || { echo "::error::deploy_inputs is not a JSON object"; exit 1; }
+
+          case "$EVENT" in
+            pull_request_target) prs=$EVENT_PR ;;
+            workflow_run) prs=$(gh api "repos/$REPO/commits/$RUN_SHA/pulls" \
+                            --jq '.[] | select(.state == "open" and .base.ref == "main") | .number') ;;
+            *) echo "::error::unexpected event $EVENT"; exit 1 ;;
+          esac
+          [ -n "$prs" ] || { echo "no open PR into main for this event"; exit 0; }
+
+          refuse() {  # refuse PR REASON: comment once, remove the label
+            gh api -X POST "repos/$REPO/issues/$1/comments" \
+              -f body="Auto-merge refused: $2. Label \`$LABEL\` removed." >/dev/null
+            gh api -X DELETE "repos/$REPO/issues/$1/labels/$(jq -rn --arg l "$LABEL" '$l | @uri')" >/dev/null || true
+            echo "::warning::PR #$1 refused: $2"
+          }
+
+          merged=0
+          for pr in $prs; do
+            read -r state draft base head author has_label < <(gh api "repos/$REPO/pulls/$pr" --jq \
+              "[.state, .draft, .base.ref, .head.sha, .user.login, ([.labels[].name] | index(\"$LABEL\") != null)] | @tsv")
+            [ "$state" = open ] || { echo "#$pr: $state"; continue; }
+            # Not ours to judge: no label, or someone else's PR. Stay quiet.
+            [ "$has_label" = true ] || { echo "#$pr: no label $LABEL"; continue; }
+            [ "$author" = "$BOT" ] || { refuse "$pr" "author is $author, auto-merge is only for $BOT"; continue; }
+            [ "$base" = main ] || { refuse "$pr" "base is $base, not main"; continue; }
+            [ "$draft" = false ] || { echo "#$pr: draft, waiting"; continue; }
+            behind=$(gh api "repos/$REPO/compare/$head...main" --jq .ahead_by)
+            [ "$behind" = 0 ] || { echo "#$pr: $behind commit(s) behind main, waiting for a rebase"; continue; }
+            rc=0; check_pr "$pr" "$head" || rc=$?
+            case $rc in
+              0) ;;
+              1) refuse "$pr" "$REASON"; continue ;;
+              *) echo "#$pr: not ready: $REASON"; continue ;;
+            esac
+            # sha= makes the merge fail if the branch moved since the checks ran.
+            gh api -X PUT "repos/$REPO/pulls/$pr/merge" -f merge_method="$MERGE_METHOD" -f sha="$head" \
+              --jq '"#'"$pr"' merged: " + .sha'
+            merged=1
+          done
+
+          if [ "$merged" = 1 ] && [ -n "$DEPLOY_WORKFLOW" ]; then
+            jq -n --argjson i "$DEPLOY_INPUTS" '{ref: "main", inputs: $i}' \
+              | gh api -X POST "repos/$REPO/actions/workflows/$DEPLOY_WORKFLOW/dispatches" --input -
+            echo "started $DEPLOY_WORKFLOW on main"
+          fi
