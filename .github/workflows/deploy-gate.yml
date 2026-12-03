@@ -21,8 +21,8 @@
 # This repo is public, so callers in any org can use it. Caller (deploy.yml):
 #   permissions:
 #     contents: read
-#     pull-requests: read            # 3b only
-#     checks: read                   # 3b only
+#     pull-requests: read            # always (see permissions below)
+#     checks: read                   # always
 #   jobs:
 #     gate:
 #       uses: jpa-infra/infra-workflows/.github/workflows/deploy-gate.yml@<commit sha>
@@ -55,8 +55,12 @@ on:
         description: Label that asked for auto-merge
         type: string
         default: automerge
+# A called workflow's permissions narrow the caller's: list here everything the
+# auto-merge check (3b) reads, and every caller must grant it too.
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
 jobs:
   gate:
     runs-on: ubuntu-latest   # no secrets, no LAN: never the home-infra runner
@@ -96,6 +100,7 @@ jobs:
           EXTRA_PROTECTED: ${{ inputs.protected_paths }}
         run: |
           set -euo pipefail
+          trap 'echo "::error::deploy gate: command failed (exit $?) at line $LINENO: $BASH_COMMAND"' ERR
           fail() { echo "::error::deploy gate: $*"; exit 1; }
           GHA='github-actions[bot]'
           # On a push event the run can start before the activity is recorded: retry ~1 min.

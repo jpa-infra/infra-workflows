@@ -99,6 +99,7 @@ jobs:
           DEPLOY_INPUTS: ${{ inputs.deploy_inputs }}
         run: |
           set -euo pipefail
+          trap 'echo "::error::auto-merge: command failed (exit $?) at line $LINENO: $BASH_COMMAND"' ERR
           # BEGIN check_pr (identical in auto-merge.yml and deploy-gate.yml; CI compares them)
           # Default protected paths: what CI runs or installs. Bash globs, * also matches /.
           PROTECTED_PATHS=".github/*
